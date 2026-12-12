@@ -78,7 +78,7 @@ class DecisionService:
         return model, display_name
 
     @classmethod
-    def get_action_queue(cls, model_name: str = "censoring_aware") -> ActionQueueResponse:
+    def get_action_queue(cls, model_name: str = "censoring_aware", retailer_id: int = 1) -> ActionQueueResponse:
         """
         Builds prioritized replenishment queue using deterministic DecisionEngine
         powered by trained ML forecasting models with empirical MA28 fallback.
@@ -184,6 +184,7 @@ class DecisionService:
                 inventory_position=contract.inventory_position,
                 recommended_order=contract.recommended_order,
                 reason=contract.reasoning_chain[0] if contract.reasoning_chain else "Replenishment evaluation",
+                retailer_id=retailer_id,
             )
 
             recommendation_str = f"Buy {contract.recommended_order}" if contract.recommended_order > 0 else (

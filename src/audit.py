@@ -48,7 +48,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
                 approved_order INTEGER,
                 reason TEXT,
                 model_used TEXT,
-                user_notes TEXT
+                user_notes TEXT,
+                retailer_id INTEGER NOT NULL DEFAULT 1
             )
         """)
         conn.execute("""
@@ -61,9 +62,14 @@ def _init_schema(conn: sqlite3.Connection) -> None:
                 status TEXT NOT NULL,         -- DRAFT, APPROVED, IN_TRANSIT, RECEIVED
                 unit_price REAL,
                 total_cost REAL,
-                expected_delivery_date TEXT
+                expected_delivery_date TEXT,
+                retailer_id INTEGER NOT NULL DEFAULT 1
             )
         """)
+        for tbl in ("decisions", "purchase_orders"):
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+            if "retailer_id" not in cols:
+                conn.execute(f"ALTER TABLE {tbl} ADD COLUMN retailer_id INTEGER NOT NULL DEFAULT 1")
 
 
 def log_recommendation(
@@ -75,6 +81,7 @@ def log_recommendation(
     recommended_order: int,
     reason: str,
     model_used: str = "censoring_aware_v2.1",
+    retailer_id: int = 1,
     db_path: Path | str = DB_PATH,
 ) -> str:
     """Log an initial recommendation and return a traceable decision ID.
@@ -87,10 +94,10 @@ def log_recommendation(
             cursor = conn.execute(
                 """
                 SELECT decision_id FROM decisions
-                WHERE sku = ? AND action_status = 'PENDING' AND created_at LIKE ?
+                WHERE sku = ? AND retailer_id = ? AND action_status = 'PENDING' AND created_at LIKE ?
                 ORDER BY created_at DESC LIMIT 1
                 """,
-                (sku, f"{today_prefix}%"),
+                (sku, retailer_id, f"{today_prefix}%"),
             )
             existing = cursor.fetchone()
             if existing:
@@ -121,8 +128,8 @@ def log_recommendation(
                 INSERT INTO decisions (
                     decision_id, created_at, sku, forecast_p50, forecast_p90,
                     inventory_position, recommended_order, action_status, approved_order,
-                    reason, model_used, user_notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, '')
+                    reason, model_used, user_notes, retailer_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, '', ?)
                 """,
                 (
                     decision_id,
@@ -135,6 +142,7 @@ def log_recommendation(
                     recommended_order,
                     reason,
                     model_used,
+                    retailer_id,
                 ),
             )
             return decision_id
@@ -149,13 +157,15 @@ def record_action(
     approved_units: int | None = None,
     user_notes: str = "",
     unit_price: float = 50.0,
+    retailer_id: int = 1,
     db_path: Path | str = DB_PATH,
 ) -> dict[str, Any]:
     """Record human approval, adjustment, or dismissal of a recommendation."""
     conn = get_db_connection(db_path)
     with conn:
         cursor = conn.execute(
-            "SELECT * FROM decisions WHERE decision_id = ?", (decision_id,)
+            "SELECT * FROM decisions WHERE decision_id = ? AND retailer_id = ?",
+            (decision_id, retailer_id),
         )
         row = cursor.fetchone()
         if not row:
@@ -182,8 +192,8 @@ def record_action(
                 """
                 INSERT INTO purchase_orders (
                     po_number, created_at, sku, ordered_units, supplier, status,
-                    unit_price, total_cost, expected_delivery_date
-                ) VALUES (?, ?, ?, ?, 'Primary Supplier', 'APPROVED', ?, ?, '')
+                    unit_price, total_cost, expected_delivery_date, retailer_id
+                ) VALUES (?, ?, ?, ?, 'Primary Supplier', 'APPROVED', ?, ?, '', ?)
                 """,
                 (
                     po_number,
@@ -192,6 +202,7 @@ def record_action(
                     final_units,
                     unit_price,
                     total_cost,
+                    retailer_id,
                 ),
             )
 
@@ -206,22 +217,32 @@ def record_action(
     }
 
 
-def get_audit_history(limit: int = 50, db_path: Path | str = DB_PATH) -> list[dict[str, Any]]:
-    """Query recent decisions and human approvals from the audit ledger."""
+def get_audit_history(
+    limit: int = 50,
+    retailer_id: int = 1,
+    db_path: Path | str = DB_PATH,
+) -> list[dict[str, Any]]:
+    """Query recent decisions and human approvals scoped to retailer_id."""
     conn = get_db_connection(db_path)
     cursor = conn.execute(
-        "SELECT * FROM decisions ORDER BY created_at DESC LIMIT ?", (limit,)
+        "SELECT * FROM decisions WHERE retailer_id = ? ORDER BY created_at DESC LIMIT ?",
+        (retailer_id, limit),
     )
     rows = [dict(r) for r in cursor.fetchall()]
     conn.close()
     return rows
 
 
-def get_purchase_orders(limit: int = 50, db_path: Path | str = DB_PATH) -> list[dict[str, Any]]:
-    """Query created purchase orders."""
+def get_purchase_orders(
+    limit: int = 50,
+    retailer_id: int = 1,
+    db_path: Path | str = DB_PATH,
+) -> list[dict[str, Any]]:
+    """Query created purchase orders scoped to retailer_id."""
     conn = get_db_connection(db_path)
     cursor = conn.execute(
-        "SELECT * FROM purchase_orders ORDER BY created_at DESC LIMIT ?", (limit,)
+        "SELECT * FROM purchase_orders WHERE retailer_id = ? ORDER BY created_at DESC LIMIT ?",
+        (retailer_id, limit),
     )
     rows = [dict(r) for r in cursor.fetchall()]
     conn.close()

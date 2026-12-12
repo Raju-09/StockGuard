@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 import secrets
+import time
+from collections import defaultdict
 from urllib.parse import urlencode
 
 import httpx
@@ -209,6 +211,21 @@ def _set_session_cookie(resp: Response, user: dict[str, Any]) -> None:
     )
 
 
+_AUTH_RATE_BUCKETS: dict[str, list[float]] = defaultdict(list)
+AUTH_RATE_LIMIT = 15
+AUTH_RATE_WINDOW_SEC = 60
+
+
+def _check_auth_rate_limit(request: Request) -> None:
+    ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    bucket = [t for t in _AUTH_RATE_BUCKETS[ip] if now - t < AUTH_RATE_WINDOW_SEC]
+    if len(bucket) >= AUTH_RATE_LIMIT:
+        raise HTTPException(status_code=429, detail="Too many authentication attempts. Please wait a minute.")
+    bucket.append(now)
+    _AUTH_RATE_BUCKETS[ip] = bucket
+
+
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request) -> Any:
     if get_current_user_optional(request):
@@ -217,7 +234,8 @@ def login_page(request: Request) -> Any:
 
 
 @app.post("/auth/register")
-def auth_register(payload: RegisterPayload) -> JSONResponse:
+def auth_register(payload: RegisterPayload, request: Request) -> JSONResponse:
+    _check_auth_rate_limit(request)
     try:
         user = register_user(
             email=payload.email,
@@ -233,7 +251,8 @@ def auth_register(payload: RegisterPayload) -> JSONResponse:
 
 
 @app.post("/auth/login")
-def auth_login(payload: LoginPayload) -> JSONResponse:
+def auth_login(payload: LoginPayload, request: Request) -> JSONResponse:
+    _check_auth_rate_limit(request)
     user = authenticate_user(payload.email, payload.password)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid email or password.")
@@ -680,6 +699,8 @@ def store_overview() -> dict[str, Any]:
 @app.post("/api/v1/upload/preview", dependencies=[Depends(require_user)])
 def upload_preview(payload: UploadPreviewPayload) -> dict[str, Any]:
     """Parse uploaded CSV/text, detect columns, suggest mappings, and return preview rows."""
+    if len(payload.csv_content) > 5_000_000:
+        raise HTTPException(status_code=413, detail="CSV file exceeds 5 MB limit.")
     try:
         df = pd.read_csv(io.StringIO(payload.csv_content))
         if df.empty:
@@ -744,18 +765,24 @@ def load_sample_store() -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"Reset error: {exc}") from exc
 
 
-@app.get("/api/v1/actions", response_model=ActionQueueResponse, dependencies=[Depends(require_user)])
-def get_action_center(model: str = "censoring_aware") -> ActionQueueResponse:
+@app.get("/api/v1/actions", response_model=ActionQueueResponse)
+def get_action_center(
+    model: str = "censoring_aware",
+    user: dict[str, Any] = Depends(require_user),
+) -> ActionQueueResponse:
     """Get prioritized actionable decisions with decision IDs and 'Why?' audit contract."""
     try:
-        return DecisionService.get_action_queue(model_name=model)
+        return DecisionService.get_action_queue(model_name=model, retailer_id=int(user["uid"]))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Action center error: {exc}") from exc
 
 
 
-@app.post("/api/v1/actions/execute", dependencies=[Depends(require_user)])
-def execute_action(payload: ActionExecutePayload) -> dict[str, Any]:
+@app.post("/api/v1/actions/execute")
+def execute_action(
+    payload: ActionExecutePayload,
+    user: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
     """Execute human approval, adjustment, or dismissal with persistent audit trail."""
     try:
         res = record_action(
@@ -764,6 +791,7 @@ def execute_action(payload: ActionExecutePayload) -> dict[str, Any]:
             approved_units=payload.approved_units,
             user_notes=payload.user_notes,
             unit_price=payload.unit_price,
+            retailer_id=int(user["uid"]),
         )
         return {
             "success": True,
@@ -798,11 +826,14 @@ def get_audit_log(limit: int = 50) -> AuditHistoryResponse:
         raise HTTPException(status_code=500, detail=f"Audit query error: {exc}") from exc
 
 
-@app.get("/api/v1/po/export", dependencies=[Depends(require_user)])
-def export_purchase_orders(format: str = "csv") -> Any:
+@app.get("/api/v1/po/export")
+def export_purchase_orders(
+    format: str = "csv",
+    user: dict[str, Any] = Depends(require_user),
+) -> Any:
     """Export approved and recommended purchase orders in standardized CSV or JSON format for ERP/distributors."""
     try:
-        pos = get_purchase_orders(limit=100)
+        pos = get_purchase_orders(limit=100, retailer_id=int(user["uid"]))
         
         # If no approved POs exist yet in this session, derive draft POs from current action queue
         if not pos:

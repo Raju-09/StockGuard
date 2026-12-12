@@ -329,3 +329,49 @@ def test_v1_actions_queue_graceful_fallback():
     assert wb["model_used"] == "MA28 Fallback"
 
 
+
+
+def test_cross_tenant_isolation():
+    client_a = TestClient(app)
+    client_b = TestClient(app)
+
+    for cl, email, store in [
+        (client_a, "tenant-a@stockguard.local", "Store A"),
+        (client_b, "tenant-b@stockguard.local", "Store B"),
+    ]:
+        r = cl.post(
+            "/auth/register",
+            json={"email": email, "password": "password-123", "name": store, "store_name": store},
+        )
+        if r.status_code != 200:
+            assert cl.post("/auth/login", json={"email": email, "password": "password-123"}).status_code == 200
+
+    actions_a = client_a.get("/api/v1/actions").json()["actions"]
+    assert len(actions_a) > 0
+    dec_a = actions_a[0]["decision_id"]
+
+    exec_a = client_a.post(
+        "/api/v1/actions/execute",
+        json={"decision_id": dec_a, "action": "APPROVED", "approved_units": 10, "unit_price": 50.0},
+    )
+    assert exec_a.status_code == 200
+    po_a = exec_a.json()["po_number"]
+
+    # Retailer B cannot approve or modify Retailer A's decision_id
+    cross_exec = client_b.post(
+        "/api/v1/actions/execute",
+        json={"decision_id": dec_a, "action": "APPROVED", "approved_units": 99, "unit_price": 50.0},
+    )
+    assert cross_exec.status_code >= 400
+
+    # Retailer B's audit history & PO export must not contain Retailer A's decision/PO
+    hist_b = client_b.get("/api/v1/audit/history").json().get("decisions", [])
+    assert all(r["decision_id"] != dec_a for r in hist_b)
+    pos_b = client_b.get("/api/v1/po/export?format=json").json()["purchase_orders"]
+    assert all(p["po_number"] != po_a for p in pos_b)
+
+
+def test_csv_upload_size_limit():
+    oversized = "a" * 5_000_005
+    res = client.post("/api/v1/upload/preview", json={"csv_text": oversized, "csv_content": oversized})
+    assert res.status_code == 413
