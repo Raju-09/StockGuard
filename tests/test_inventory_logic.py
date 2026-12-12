@@ -1,6 +1,5 @@
 """tests/test_inventory_logic.py — MOQ, case-pack, and inventory constraint tests."""
 
-import pytest
 from src.predict import _compute_recommended_order
 
 

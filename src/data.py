@@ -249,7 +249,7 @@ def load_uci_online_retail(
 
     # Standardise column names
     raw.columns = [str(c).strip().replace(" ", "_") for c in raw.columns]
-    
+
     # Handle possible column name variations across UCI Online Retail releases
     invoice_col = "Invoice" if "Invoice" in raw.columns else "InvoiceNo"
     desc_col = "Description" if "Description" in raw.columns else "StockCode"
@@ -299,12 +299,12 @@ def load_uci_online_retail(
         avg_price = float(sku_df["price"].median()) if not sku_df.empty else 10.0
         sku_expanded["price"] = sku_expanded["price"].fillna(avg_price)
         sku_expanded["sales"] = sku_expanded["sales"].fillna(0).astype(int)
-        
+
         # Approximate retail inventory trajectory for benchmarking
         # stockout flag when demand is unserved / sales hit 0 on weekdays
         rolling_mean = sku_expanded["sales"].rolling(window=7, min_periods=1).mean()
         stockout_flag = ((sku_expanded["sales"] == 0) & (rolling_mean > 2.0)).astype(int)
-        
+
         # Synthetic on-hand simulation to complete observed schema contract
         sim_opening = (rolling_mean * 3).round().astype(int)
         sim_closing = np.maximum(0, sim_opening - sku_expanded["sales"])

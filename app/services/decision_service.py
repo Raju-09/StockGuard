@@ -3,17 +3,33 @@ app/services/decision_service.py — Application Service for Replenishment Decis
 Coordinates between the domain DecisionEngine, the ML Forecasting layer, and SQLite Audit Log.
 """
 
+from pathlib import Path
 from typing import Any
+import logging
+import numpy as np
 import pandas as pd
+
 from app.schemas.decision import ActionItemResponse, ActionQueueResponse, WhyBreakdown
 from src.audit import log_recommendation
 from src.data import load_observed
+from src.features import build_features
 from src.inventory.decision import (
     ActionType,
     DecisionEngine,
     DemandForecast,
     InventoryState,
 )
+from src.train import (
+    DEFAULT_MODELS_DIR,
+    _load_registry,
+    load_model,
+    predict_with_model,
+)
+
+logger = logging.getLogger(__name__)
+
+# In-memory model cache to avoid re-reading joblib files from disk on every request
+_MODEL_CACHE: dict[str, Any] = {}
 
 
 class DecisionService:
@@ -33,12 +49,64 @@ class DecisionService:
     }
 
     @classmethod
-    def get_action_queue(cls) -> ActionQueueResponse:
+    def _load_forecast_model(
+        cls,
+        model_name: str = "censoring_aware",
+        models_dir: Path | str = DEFAULT_MODELS_DIR,
+    ) -> tuple[Any, str]:
+        """Load requested model from cache or disk, returning (model, display_name)."""
+        models_dir = Path(models_dir)
+        if model_name not in _MODEL_CACHE:
+            model = load_model(model_name, models_dir=models_dir)
+            _MODEL_CACHE[model_name] = model
+        else:
+            model = _MODEL_CACHE[model_name]
+
+        registry = _load_registry(models_dir)
+        version = registry.get(model_name, {}).get("latest", "v3")
+
+        name_map = {
+            "censoring_aware": f"CensoringAwareModel {version}",
+            "gradient_boost": f"GradientBoostingModel {version}",
+            "random_forest": f"RandomForestModel {version}",
+            "linear": f"LinearRegressionModel {version}",
+            "ma14": f"MovingAverage14 {version}",
+            "ma7": f"MovingAverage7 {version}",
+            "naive": f"NaiveForecast {version}",
+        }
+        display_name = name_map.get(model_name, f"{model_name} {version}")
+        return model, display_name
+
+    @classmethod
+    def get_action_queue(cls, model_name: str = "censoring_aware") -> ActionQueueResponse:
         """
-        Builds prioritized replenishment queue using deterministic DecisionEngine.
+        Builds prioritized replenishment queue using deterministic DecisionEngine
+        powered by trained ML forecasting models with empirical MA28 fallback.
         """
         df = load_observed()
         skus = sorted(df["product"].unique())
+
+        # Attempt batch ML forecasting for all SKUs
+        using_ml = False
+        active_model_name = "MA28 Fallback"
+        sku_predictions: dict[str, float] = {}
+
+        try:
+            model, active_model_name = cls._load_forecast_model(model_name)
+            featured_df = build_features(df)
+            latest_rows = featured_df.groupby("product", as_index=False).last()
+            preds = predict_with_model(model, latest_rows)
+            for product, pred_val in zip(latest_rows["product"].astype(str), preds):
+                if not np.isnan(pred_val) and pred_val > 0.0:
+                    sku_predictions[product] = float(pred_val)
+            using_ml = True
+        except Exception as exc:
+            logger.warning(
+                "ML model '%s' unavailable or prediction failed, using MA28 fallback: %s",
+                model_name,
+                exc,
+            )
+            active_model_name = "MA28 Fallback"
 
         actions: list[ActionItemResponse] = []
         total_stockout_exposure = 0.0
@@ -54,9 +122,16 @@ class DecisionService:
             on_hand = int(prod_df["opening_stock"].iloc[-1]) if not prod_df.empty else 20
             sales = prod_df["sales"].values
 
-            # Demand profiling
-            daily_mean = max(0.5, float(sales[-28:].mean())) if len(sales) >= 7 else 5.0
+            # Daily dispersion (sigma_D) from historical observations
             daily_std = max(0.5, float(sales[-28:].std())) if len(sales) >= 7 else 1.5
+
+            # Forecast point estimate: use trained model prediction if available, else MA28
+            if using_ml and str(sku) in sku_predictions:
+                daily_mean = max(0.1, round(sku_predictions[str(sku)], 2))
+                sku_model_used = active_model_name
+            else:
+                daily_mean = max(0.5, float(sales[-28:].mean())) if len(sales) >= 7 else 5.0
+                sku_model_used = "MA28 Fallback"
 
             forecast = DemandForecast(
                 p10=round(max(0.0, daily_mean * 0.70), 2),
@@ -130,7 +205,7 @@ class DecisionService:
                 target_service_level="95%",
                 moq=state.moq,
                 case_pack=state.pack_size,
-                model_used="Tobit Decensored + Base-Stock (s,S)",
+                model_used=sku_model_used,
                 why_narrative="; ".join(contract.reasoning_chain[:2]),
                 reasoning_chain=contract.reasoning_chain,
             )

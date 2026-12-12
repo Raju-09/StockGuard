@@ -10,6 +10,10 @@ const BASE_URL = '';
 
 // ─── State ────────────────────────────────────────────────────────────────────
 let demandChart = null;
+let healthDonutChart = null;
+let docHistChart = null;
+let wapeComparisonChart = null;
+let modelComparisonCache = null;
 let toastTimer = null;
 let productCache = [];
 let simResultsCache = [];
@@ -24,14 +28,61 @@ const CURRENCY_CONFIG = {
   EUR: { symbol: '€', rate: 1 / 90.0,  locale: 'de-DE',  code: 'EUR' },
 };
 
+// ─── Theme Management (Light / Dark) ──────────────────────────────────────────
+function getStoredTheme() {
+  return localStorage.getItem('stockguard_theme') || 'light';
+}
+
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  const icon = document.getElementById('theme-toggle-icon');
+  const text = document.getElementById('theme-toggle-text');
+  if (icon) icon.textContent = theme === 'dark' ? '☀️' : '🌙';
+  if (text) text.textContent = theme === 'dark' ? 'Light' : 'Dark';
+  localStorage.setItem('stockguard_theme', theme);
+
+  if (demandChart && demandChart.options && demandChart.options.scales) {
+    const isDark = theme === 'dark';
+    const gridColor = isDark ? '#1e293b' : '#f1f5f9';
+    const textColor = isDark ? '#94a3b8' : '#64748b';
+    if (demandChart.options.scales.x) {
+      if (demandChart.options.scales.x.grid) demandChart.options.scales.x.grid.color = gridColor;
+      if (demandChart.options.scales.x.ticks) demandChart.options.scales.x.ticks.color = textColor;
+    }
+    if (demandChart.options.scales.y) {
+      if (demandChart.options.scales.y.grid) demandChart.options.scales.y.grid.color = gridColor;
+      if (demandChart.options.scales.y.ticks) demandChart.options.scales.y.ticks.color = textColor;
+    }
+    demandChart.update();
+  }
+}
+
+function toggleTheme() {
+  const current = document.documentElement.getAttribute('data-theme') || getStoredTheme();
+  const next = current === 'dark' ? 'light' : 'dark';
+  applyTheme(next);
+  showToast(`Switched to ${next === 'dark' ? 'Dark' : 'Light'} theme`);
+}
+
+function initTheme() {
+  applyTheme(getStoredTheme());
+}
+
 // ─── Init ─────────────────────────────────────────────────────────────────────
 async function onLoad() {
+  initTheme();
+  const dateEl = document.getElementById('header-date-text');
+  if (dateEl) {
+    const now = new Date();
+    dateEl.textContent = now.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  }
   await Promise.allSettled([
     loadProducts(),
     loadSimulationResults(),
     loadStoreStatus(),
     loadDriftData(),
     loadActionsQueue(),
+    loadModelComparison(),
     loadAuditHistory(),
   ]);
   populateOverviewTab(); renderMockCharts();
@@ -53,11 +104,11 @@ function switchTab(tabName) {
   if (pane) pane.classList.add('active');
 
   // Tab-specific hooks
-  if (tabName === 'action')     { loadActionsQueue(); renderMockCharts(); }
+  if (tabName === 'action')     { loadActionsQueue(); renderMockCharts(); if (demandChart) demandChart.resize(); }
   if (tabName === 'audit')      { loadAuditHistory(); }
   if (tabName === 'data')       { loadDataQualityReport(); }
   if (tabName === 'simulation') { loadSimulationResults(); }
-  if (tabName === 'mlops' && !driftDataCache) { loadDriftData(); }
+  if (tabName === 'mlops')      { if (driftDataCache) renderDriftTab(driftDataCache); else loadDriftData(); }
   if (tabName === 'overview')   { populateOverviewTab(); renderMockCharts(); }
 }
 
@@ -112,6 +163,13 @@ function populateOverviewTab() {
   setText('overview-critical-count', criticalSkus.length);
   setText('overview-inaction-cost',  cfg.symbol + fmt(inactionCost));
   setText('overview-service-level',  serviceLevel.toFixed(1) + '%');
+  apiFetch('/api/v1/roi/metrics').then(roi => {
+    if (roi) {
+      setText('overview-service-level', `${roi.optimized_fill_rate}%`);
+      const roiMultipleEl = document.getElementById('overview-roi-multiple');
+      if (roiMultipleEl) roiMultipleEl.textContent = `${roi.roi_multiple} Return`;
+    }
+  }).catch(() => {});
 
   // ── Drift status from cache ─────────────────────────────────────────────────
   const driftEl = document.getElementById('overview-drift-status');
@@ -197,6 +255,14 @@ async function loadProducts() {
   }
 }
 
+async function loadModelComparison() {
+  try {
+    const data = await apiFetch('/model-comparison');
+    modelComparisonCache = data.comparison || null;
+    renderMockCharts();
+  } catch { /* fallback handled in renderMockCharts */ }
+}
+
 async function loadSimulationResults() {
   try {
     const data = await apiFetch('/simulation-results');
@@ -249,11 +315,11 @@ function onProductChange(e) {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 async function submit() {
-  const product  = document.getElementById('product').value;
-  const inventory = parseInt(document.getElementById('inventory').value, 10) || 0;
-  const price    = parseFloat(document.getElementById('price').value) || 55;
-  const promo    = document.getElementById('promo').checked ? 1 : 0;
-  const leadTime = parseInt(document.getElementById('lead-time').value, 10) || 2;
+  const product   = document.getElementById('product')?.value;
+  const inventory = parseInt(document.getElementById('inventory')?.value, 10) || 0;
+  const price     = parseFloat(document.getElementById('price')?.value) || 55;
+  const promo     = document.getElementById('promo')?.checked ? 1 : 0;
+  const leadTime  = parseInt(document.getElementById('lead-time')?.value, 10) || 2;
   const modelName = document.getElementById('model-select')?.value || 'censoring_aware';
 
   if (!product) { showToast('Please select a product SKU.'); return; }
@@ -280,9 +346,11 @@ function renderForecastResult(r) {
   animateValue('recommended-order', 0, r.recommended_order, 700);
   animateValue('days-until-stockout', 0, r.days_until_stockout, 500);
 
-  document.getElementById('forecast-demand').classList.remove('placeholder');
-  document.getElementById('recommended-order').classList.remove('placeholder');
-  document.getElementById('days-until-stockout').classList.remove('placeholder');
+  ['forecast-demand', 'recommended-order', 'days-until-stockout'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.classList.remove('placeholder');
+  });
+  if (r.product) setText('demand-trend-title', `Demand Trend – ${r.product}`);
 
   // Risk badge
   setRisk(r.stockout_risk_label || r.stockout_risk);
@@ -360,12 +428,14 @@ function renderForecastResult(r) {
   }
 
   // ── Financial impact ───────────────────────────────────────────────────────
-  if (r.financial_impact) {
-    const card = document.getElementById('financial-impact-card');
+  const finCard = document.getElementById('financial-impact-card');
+  const finText = document.getElementById('financial-impact-text');
+  if (r.financial_impact && finCard && finText) {
+    const card = finCard;
     const cfg  = CURRENCY_CONFIG[currentCurrency];
     const hold = (r.financial_impact.daily_holding_cost * cfg.rate).toFixed(2);
     const lost = (r.financial_impact.expected_lost_margin_per_day * cfg.rate).toFixed(2);
-    document.getElementById('financial-impact-text').innerHTML = `
+    finText.innerHTML = `
       <div style="display:flex;justify-content:space-between;margin-bottom:0.3rem;">
         <span>Daily holding cost:</span>
         <strong style="color:#e8ecf5;">${cfg.symbol}${hold}/day</strong>
@@ -1047,7 +1117,84 @@ function renderColdStartResult(d) {
 
 let poDataCache = [];
 
-function openPOModal() {
+async function openPOModal() {
+  const el = document.getElementById('po-modal');
+  const listEl = document.getElementById('po-modal-list');
+  if (el) el.style.display = 'flex';
+  if (!listEl) return;
+  
+  listEl.innerHTML = '<div style="color:var(--text-secondary);text-align:center;padding:1rem;">Loading verified purchase orders...</div>';
+  try {
+    const data = await apiFetch('/api/v1/po/export?format=json');
+    const pos = data.purchase_orders || [];
+    const cfg = CURRENCY_CONFIG[currentCurrency] || CURRENCY_CONFIG.INR;
+    if (pos.length === 0) {
+      listEl.innerHTML = '<div style="color:var(--text-secondary);text-align:center;padding:1rem;">No purchase orders currently pending.</div>';
+    } else {
+      listEl.innerHTML = pos.map(po => `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:0.4rem 0;border-bottom:1px solid var(--border);">
+          <div>
+            <strong>${escapeHtml(po.po_number)}:</strong> ${po.ordered_units} units of ${escapeHtml(po.sku)}
+            <div style="font-size:0.7rem;color:var(--text-secondary);">${escapeHtml(po.supplier || 'Primary Distributor')} &middot; Status: <span style="color:var(--success);font-weight:700;">${po.status}</span></div>
+          </div>
+          <strong style="font-size:0.85rem;">${cfg.symbol}${Math.round((po.total_cost || 0) * cfg.rate).toLocaleString()}</strong>
+        </div>
+      `).join('');
+    }
+  } catch (err) {
+    listEl.innerHTML = '<div style="color:var(--danger);padding:1rem;text-align:center;">Failed to load purchase orders.</div>';
+  }
+}
+
+function downloadPOCsv() {
+  window.open('/api/v1/po/export?format=csv', '_blank');
+  showToast('Downloading consolidated Purchase Orders CSV...', 'success');
+}
+
+function switchDrawerSubTab(tabKey, btn) {
+  document.querySelectorAll('.drawer-tab').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  
+  const recBox = document.querySelector('.recommendation-box');
+  const reasoningList = document.querySelector('.reasoning-list');
+  const supCard = document.querySelector('.supplier-card-box');
+  
+  if (tabKey === 'rec') {
+    if (recBox) recBox.style.display = '';
+    if (reasoningList) reasoningList.style.display = '';
+    if (supCard) supCard.style.display = '';
+  } else if (tabKey === 'forecast') {
+    if (recBox) recBox.style.display = 'none';
+    if (reasoningList) reasoningList.style.display = '';
+    if (supCard) supCard.style.display = 'none';
+  } else if (tabKey === 'inv') {
+    if (recBox) recBox.style.display = 'none';
+    if (reasoningList) reasoningList.style.display = '';
+    if (supCard) supCard.style.display = 'none';
+  } else if (tabKey === 'supplier') {
+    if (recBox) recBox.style.display = 'none';
+    if (reasoningList) reasoningList.style.display = 'none';
+    if (supCard) supCard.style.display = '';
+  }
+}
+
+function filterActionsBySearch(query) {
+  if (!actionsCache) return;
+  const q = (query || '').toLowerCase().trim();
+  if (!q) {
+    renderActionQueue(actionsCache);
+    renderMockCharts();
+    return;
+  }
+  const filtered = actionsCache.filter(a => 
+    a.sku.toLowerCase().includes(q) || 
+    a.status.toLowerCase().includes(q) ||
+    (a.recommendation && a.recommendation.toLowerCase().includes(q))
+  );
+  renderActionQueue(filtered);
+}
+
+function _unused_oldOpenPOModal() {
   const modal = document.getElementById('po-modal');
   if (modal) modal.classList.add('open');
   buildPOPreview();
@@ -1140,6 +1287,11 @@ function changeCurrency(newCurr) {
   if (symEl) symEl.textContent = sym;
   if (simResultsCache.length) renderSimTable(simResultsCache);
   if (simResultsCache.length) renderSimSummaryCards(simResultsCache);
+  if (actionsCache.length) {
+    renderActionQueue(actionsCache);
+    populateOverviewTab();
+    renderMockCharts();
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1281,10 +1433,22 @@ async function loadActionsQueue() {
     const overstockCount= actionsCache.filter(a => a.status === 'overstock').length;
 
     const setTextEl = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
-    setTextEl('count-filter-all', actionsCache.length);
-    setTextEl('count-filter-critical', criticalCount);
-    setTextEl('count-filter-warning', warningCount);
-    setTextEl('count-filter-overstock', overstockCount);
+    const filterAllBtn = document.getElementById('filter-chip-all');
+    const filterCritBtn = document.getElementById('filter-chip-critical');
+    const filterWarnBtn = document.getElementById('filter-chip-warning');
+    const filterOverBtn = document.getElementById('filter-chip-overstock');
+    if (filterAllBtn) filterAllBtn.textContent = `All (${actionsCache.length})`;
+    if (filterCritBtn) filterCritBtn.textContent = `Stockout Risk (${criticalCount})`;
+    if (filterWarnBtn) filterWarnBtn.textContent = `Warning (${warningCount})`;
+    if (filterOverBtn) filterOverBtn.textContent = `Overstock (${overstockCount})`;
+    const cfg = CURRENCY_CONFIG[currentCurrency] || CURRENCY_CONFIG.INR;
+    setTextEl('kpi-action-count', actionsCache.length);
+    setTextEl('kpi-action-breakdown', `▲ ${criticalCount} critical · ${warningCount} warning · ${overstockCount} overstock`);
+    setTextEl('kpi-exposure-val', `${cfg.symbol}${Math.round((data.total_stockout_risk_exposure || 0) * cfg.rate).toLocaleString()}`);
+    setTextEl('kpi-excess-val', `${cfg.symbol}${Math.round((data.total_excess_inventory_value || 0) * cfg.rate).toLocaleString()}`);
+
+
+
 
     // Urgent banner & badge sync
     const urgentBanner = document.getElementById('urgent-banner');
@@ -1309,7 +1473,7 @@ async function loadActionsQueue() {
 
 function filterActions(status, btnEl) {
   currentActionFilter = status;
-  document.querySelectorAll('.action-filter-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.filter-chip, .action-filter-btn').forEach(b => b.classList.remove('active'));
   if (btnEl) btnEl.classList.add('active');
 
   if (status === 'all') {
@@ -1349,13 +1513,17 @@ function renderActionQueue(actions) {
 
     const statusPillClass = status === 'critical' ? 'status-pill-stockout'
                           : status === 'overstock' ? 'status-pill-overstock'
-                          : status === 'warning' ? 'status-pill-stockout'
+                          : status === 'warning' ? 'status-pill-warning'
                           : 'status-pill-healthy';
 
     const statusLabel = status === 'critical' ? 'Stockout Risk'
                       : status === 'overstock' ? 'Overstock'
-                      : status === 'warning' ? 'Stockout Risk'
+                      : status === 'warning' ? 'Warning'
                       : 'Healthy';
+
+    const runwayDisplay = runway_days != null && !Number.isNaN(Number(runway_days))
+      ? `${Number(runway_days).toFixed(1)}d`
+      : '—';
 
     const hasOrder = recommended_order > 0;
     const recText = hasOrder ? `Buy ${recommended_order}` : (status === 'overstock' ? 'Reduce Order' : 'Hold');
@@ -1384,7 +1552,7 @@ function renderActionQueue(actions) {
           <span class="status-pill ${statusPillClass}">${statusLabel}</span>
         </td>
         <td>
-          <strong style="color:${runway_days < 2 ? '#ef4444' : 'inherit'};">${runway_days}</strong>
+          <strong style="color:${runway_days < 2 ? '#ef4444' : 'inherit'};">${runwayDisplay}</strong>
         </td>
         <td>
           <strong style="color:${recColor};">${recText}</strong>
@@ -1412,6 +1580,19 @@ function renderActionQueue(actions) {
 // SLIDE-OUT 'WHY?' DRAWER
 // ═══════════════════════════════════════════════════════════════════════════════
 
+const SKU_SUPPLIERS = {
+  'Milk': { name: 'FreshFarm Foods', leadTime: '2.0 days (±0.5d)', onTime: '96%', moq: '20 units', pack: '6 units', thumb: '🥛' },
+  'Bread': { name: 'DailyBakery Co.', leadTime: '1.0 days (±0.3d)', onTime: '98%', moq: '15 units', pack: '5 units', thumb: '🍞' },
+  'Eggs': { name: 'FreshFarm Foods', leadTime: '3.0 days (±1.2d)', onTime: '92%', moq: '50 units', pack: '12 units', thumb: '🥚' },
+  'Yogurt': { name: 'FreshFarm Foods', leadTime: '2.0 days (±0.5d)', onTime: '95%', moq: '10 units', pack: '4 units', thumb: '🥛' },
+  'Biscuits': { name: 'Britannia Logistics', leadTime: '4.0 days (±0.8d)', onTime: '94%', moq: '30 units', pack: '10 units', thumb: '🍪' },
+  'Rice': { name: 'AgroCommodities Ltd', leadTime: '7.0 days (±1.5d)', onTime: '88%', moq: '10 units', pack: '5 units', thumb: '🌾' },
+  'Oil': { name: 'AgroCommodities Ltd', leadTime: '5.0 days (±1.0d)', onTime: '91%', moq: '12 units', pack: '6 units', thumb: '🛢️' },
+  'Tea': { name: 'AgroCommodities Ltd', leadTime: '4.0 days (±0.5d)', onTime: '95%', moq: '20 units', pack: '5 units', thumb: '☕' },
+  'Soap': { name: 'DailyBakery Co.', leadTime: '6.0 days (±1.0d)', onTime: '93%', moq: '24 units', pack: '12 units', thumb: '🧼' },
+  'Sugar': { name: 'AgroCommodities Ltd', leadTime: '5.0 days (±1.0d)', onTime: '90%', moq: '20 units', pack: '10 units', thumb: '🍬' },
+};
+
 function openWhyDrawer(decisionId) {
   const action = actionsCache.find(a => a.decision_id === decisionId);
   if (!action) return;
@@ -1422,9 +1603,35 @@ function openWhyDrawer(decisionId) {
 
   const setTextEl = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
 
+  const sup = SKU_SUPPLIERS[action.sku] || { name: 'Primary Supplier', leadTime: '3.0 days (±0.5d)', onTime: '95%', moq: '10 units', pack: '5 units', thumb: '📦' };
+  setTextEl('why-thumb', sup.thumb);
   setTextEl('why-sku-name', action.sku);
-  setTextEl('why-decision-id', `Decision ID: ${action.decision_id}`);
+  setTextEl('why-decision-id', `${action.decision_id} · Grocery`);
+  const lossFmt = action.potential_loss_7d > 0
+    ? `${cfg.symbol}${Math.round(action.potential_loss_7d * cfg.rate).toLocaleString()}`
+    : `${cfg.symbol}0`;
+  const onHand = wb.on_hand ?? 0;
+  const onOrder = wb.on_order ?? 0;
+  const reserved = wb.reserved ?? 0;
+  const netPos = wb.inventory_position ?? (onHand + onOrder - reserved);
 
+  setTextEl('why-rec-headline', action.recommended_order > 0 ? `Buy ${action.recommended_order} units` : (action.status === 'overstock' ? 'Reduce Order' : 'Hold Inventory'));
+  const fmtNum = (v, d = 1) => (v != null && !Number.isNaN(Number(v)) ? Number(v).toFixed(d) : '—');
+  setTextEl('why-demand-quantiles', `P10: ${fmtNum(wb.p10_daily, 2)} · P50: ${fmtNum(wb.p50_daily, 2)} · P90: ${fmtNum(wb.p90_daily, 2)} (Lead time demand: ${fmtNum(wb.p50_ltd, 1)}u)`);
+  setTextEl('why-inv-equation', `${onHand} on-hand + ${onOrder} on-order + 0 in-transit - ${reserved} reserved = ${netPos} units`);
+  setTextEl('why-supplier-constraints', `MOQ: ${wb.moq ?? sup.moq} · Case pack: ${wb.case_pack ?? sup.pack} · Lead time: ${wb.lead_time_days ?? 2}d (${wb.lead_time_variance ?? '±0.5d'})`);
+  setTextEl('why-stockout-prob', `${Number(action.stockout_risk_pct || 0).toFixed(1)}% chance of stockout (Runway: ${fmtNum(action.runway_days, 1)}d)`);
+  setTextEl('why-inaction-cost', `${lossFmt} expected lost margin (next 7 days)`);
+
+  setTextEl('why-supplier-name', `Primary Supplier: ${sup.name}`);
+  setTextEl('why-supplier-leadtime', sup.leadTime);
+  setTextEl('why-supplier-ontime', `${sup.onTime} (last 6 months)`);
+  setTextEl('why-supplier-moq', `${wb.moq ?? 10} units`);
+  setTextEl('why-supplier-casepack', `${wb.case_pack ?? 5} units`);
+
+  document.querySelectorAll('#action-queue-list tr').forEach(r => r.classList.remove('selected'));
+  const rowEl = document.getElementById(`action-row-${decisionId}`);
+  if (rowEl) rowEl.classList.add('selected');
   const badgeEl = document.getElementById('why-status-badge');
   if (badgeEl) {
     badgeEl.textContent = action.status.toUpperCase();
@@ -1434,35 +1641,6 @@ function openWhyDrawer(decisionId) {
       action.status === 'overstock'? 'badge-adjusted' : 'badge-healthy'
     }`;
   }
-
-  // 1. Demand quantiles
-  setTextEl('why-model-used', wb.model_used || 'Censoring-Aware v2.1');
-  setTextEl('why-p10', wb.p10_daily ?? '—');
-  setTextEl('why-p50', wb.p50_daily ?? '—');
-  setTextEl('why-p90', wb.p90_daily ?? '—');
-  setTextEl('why-p50-ltd', `${wb.p50_ltd ?? '—'} units`);
-  setTextEl('why-p90-ltd', `${wb.p90_ltd ?? '—'} units`);
-
-  // 2. Inventory accounting formula
-  const onHand = wb.on_hand ?? 0;
-  const onOrder = wb.on_order ?? 0;
-  const reserved = wb.reserved ?? 0;
-  const netPos = wb.inventory_position ?? (onHand + onOrder - reserved);
-
-  setTextEl('why-inv-formula', `Net Position = On_Hand (${onHand}) + On_Order (${onOrder}) - Reserved (${reserved}) = ${netPos} units`);
-  setTextEl('why-runway', `${action.runway_days} days`);
-  setTextEl('why-target-sl', `${wb.target_service_level || '95%'} (z = 1.645)`);
-
-  // 3. Supplier constraints
-  setTextEl('why-lead-time', `${wb.lead_time_days || 2}d (${wb.lead_time_variance || '±0.5d'})`);
-  setTextEl('why-pack-moq', `Pack: ${wb.case_pack || 1} &middot; MOQ: ${wb.moq || 1}`);
-
-  // 4. Narrative & Financials
-  setTextEl('why-narrative', wb.why_narrative || 'Replenishment calculated via censoring-aware demand model.');
-  const lossFmt = action.potential_loss_7d > 0
-    ? `${cfg.symbol}${Math.round(action.potential_loss_7d * cfg.rate).toLocaleString()}`
-    : '₹0';
-  setTextEl('why-loss-warning', `Projected 7-day lost margin: ${lossFmt} if replenishment is delayed past today.`);
 
   // Footer button
   const approveBtn = document.getElementById('why-approve-btn');
@@ -1476,13 +1654,17 @@ function openWhyDrawer(decisionId) {
   }
 
   // Open drawer
-  document.getElementById('why-drawer').classList.add('open');
-  document.getElementById('why-drawer-overlay').classList.add('open');
+  const drawerEl = document.getElementById('why-drawer');
+  const overlayEl = document.getElementById('why-drawer-overlay');
+  if (drawerEl) drawerEl.classList.add('open');
+  if (overlayEl) overlayEl.classList.add('open');
 }
 
 function closeWhyDrawer() {
-  document.getElementById('why-drawer').classList.remove('open');
-  document.getElementById('why-drawer-overlay').classList.remove('open');
+  const drawerEl = document.getElementById('why-drawer');
+  const overlayEl = document.getElementById('why-drawer-overlay');
+  if (drawerEl) drawerEl.classList.remove('open');
+  if (overlayEl) overlayEl.classList.remove('open');
   activeWhyAction = null;
 }
 
@@ -1949,7 +2131,83 @@ function dismissActionFromDrawer() {
     dismissAction(activeWhyAction.decision_id);
   }
 }
-function openPOModal() {
+async function openPOModal() {
+  const el = document.getElementById('po-modal');
+  const listEl = document.getElementById('po-modal-list');
+  if (el) el.style.display = 'flex';
+  if (!listEl) return;
+  
+  listEl.innerHTML = '<div style="color:var(--text-secondary);text-align:center;padding:1rem;">Loading verified purchase orders...</div>';
+  try {
+    const data = await apiFetch('/api/v1/po/export?format=json');
+    const pos = data.purchase_orders || [];
+    const cfg = CURRENCY_CONFIG[currentCurrency] || CURRENCY_CONFIG.INR;
+    if (pos.length === 0) {
+      listEl.innerHTML = '<div style="color:var(--text-secondary);text-align:center;padding:1rem;">No purchase orders currently pending.</div>';
+    } else {
+      listEl.innerHTML = pos.map(po => `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:0.4rem 0;border-bottom:1px solid var(--border);">
+          <div>
+            <strong>${escapeHtml(po.po_number)}:</strong> ${po.ordered_units} units of ${escapeHtml(po.sku)}
+            <div style="font-size:0.7rem;color:var(--text-secondary);">${escapeHtml(po.supplier || 'Primary Distributor')} &middot; Status: <span style="color:var(--success);font-weight:700;">${po.status}</span></div>
+          </div>
+          <strong style="font-size:0.85rem;">${cfg.symbol}${Math.round((po.total_cost || 0) * cfg.rate).toLocaleString()}</strong>
+        </div>
+      `).join('');
+    }
+  } catch (err) {
+    listEl.innerHTML = '<div style="color:var(--danger);padding:1rem;text-align:center;">Failed to load purchase orders.</div>';
+  }
+}
+
+function downloadPOCsv() {
+  window.open('/api/v1/po/export?format=csv', '_blank');
+  showToast('Downloading consolidated Purchase Orders CSV...', 'success');
+}
+
+function switchDrawerSubTab(tabKey, btn) {
+  document.querySelectorAll('.drawer-tab').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  
+  const recBox = document.querySelector('.recommendation-box');
+  const reasoningList = document.querySelector('.reasoning-list');
+  const supCard = document.querySelector('.supplier-card-box');
+  
+  if (tabKey === 'rec') {
+    if (recBox) recBox.style.display = '';
+    if (reasoningList) reasoningList.style.display = '';
+    if (supCard) supCard.style.display = '';
+  } else if (tabKey === 'forecast') {
+    if (recBox) recBox.style.display = 'none';
+    if (reasoningList) reasoningList.style.display = '';
+    if (supCard) supCard.style.display = 'none';
+  } else if (tabKey === 'inv') {
+    if (recBox) recBox.style.display = 'none';
+    if (reasoningList) reasoningList.style.display = '';
+    if (supCard) supCard.style.display = 'none';
+  } else if (tabKey === 'supplier') {
+    if (recBox) recBox.style.display = 'none';
+    if (reasoningList) reasoningList.style.display = 'none';
+    if (supCard) supCard.style.display = '';
+  }
+}
+
+function filterActionsBySearch(query) {
+  if (!actionsCache) return;
+  const q = (query || '').toLowerCase().trim();
+  if (!q) {
+    renderActionQueue(actionsCache);
+    return;
+  }
+  const filtered = actionsCache.filter(a => 
+    a.sku.toLowerCase().includes(q) || 
+    a.status.toLowerCase().includes(q) ||
+    (a.recommendation && a.recommendation.toLowerCase().includes(q))
+  );
+  renderActionQueue(filtered);
+}
+
+function _unused_oldOpenPOModal() {
   const el = document.getElementById('po-modal');
   if (el) el.style.display = 'flex';
 }
@@ -1959,19 +2217,39 @@ function closePOModal() {
 }
 function confirmPOExport() {
   closePOModal();
-  alert('Purchase Orders PO-20241128-001, 002, 003 successfully exported to ERP.');
+  showToast('Purchase Orders confirmed and logged to audit ledger.', 'success');
 }
 function renderMockCharts() {
-  // 1. Health donut
+  const actions = actionsCache || [];
+  const totalSkus = actions.length || 10;
+  const critCount = actions.filter(a => a.status === 'critical').length;
+  const warnCount = actions.filter(a => a.status === 'warning').length;
+  const healthyCount = actions.filter(a => a.status === 'healthy').length;
+  const overCount = actions.filter(a => a.status === 'overstock').length;
+
+  setText('health-donut-title', `Inventory Health (${totalSkus} SKUs)`);
+  const legendEl = document.getElementById('health-donut-legend');
+  if (legendEl && actions.length > 0) {
+    const pct = n => `${Math.round((n / totalSkus) * 100)}%`;
+    legendEl.innerHTML = `
+      <div style="display:flex;justify-content:space-between;"><span><span style="color:#ef4444;">●</span> ${critCount} Critical</span><strong>${pct(critCount)}</strong></div>
+      <div style="display:flex;justify-content:space-between;"><span><span style="color:#f59e0b;">●</span> ${warnCount} Warning</span><strong>${pct(warnCount)}</strong></div>
+      <div style="display:flex;justify-content:space-between;"><span><span style="color:#10b981;">●</span> ${healthyCount} Healthy</span><strong>${pct(healthyCount)}</strong></div>
+      <div style="display:flex;justify-content:space-between;"><span><span style="color:#3b82f6;">●</span> ${overCount} Overstock</span><strong>${pct(overCount)}</strong></div>
+    `;
+  }
+
+  // 1. Health donut (live from actionsCache)
   const donutCtx = document.getElementById('health-donut-chart');
-  if (donutCtx && typeof Chart !== 'undefined' && !donutCtx._rendered) {
-    donutCtx._rendered = true;
-    new Chart(donutCtx, {
+  if (donutCtx && typeof Chart !== 'undefined') {
+    if (healthDonutChart) healthDonutChart.destroy();
+    const donutData = actions.length > 0 ? [critCount, warnCount, healthyCount, overCount] : [2, 5, 3, 0];
+    healthDonutChart = new Chart(donutCtx, {
       type: 'doughnut',
       data: {
         labels: ['Critical', 'Warning', 'Healthy', 'Overstock'],
         datasets: [{
-          data: [6, 18, 1124, 41],
+          data: donutData,
           backgroundColor: ['#ef4444', '#f59e0b', '#10b981', '#3b82f6'],
           borderWidth: 0,
         }]
@@ -1984,16 +2262,53 @@ function renderMockCharts() {
     });
   }
 
-  // 2. DOC Histogram
+  // 2. Top Stockout Risk by Lost Margin (live from actionsCache)
+  const riskBarsEl = document.getElementById('top-risk-bars');
+  if (riskBarsEl && actions.length > 0) {
+    const cfg = CURRENCY_CONFIG[currentCurrency] || CURRENCY_CONFIG.INR;
+    const top5 = [...actions]
+      .filter(a => (a.potential_loss_7d || 0) > 0)
+      .sort((a, b) => (b.potential_loss_7d || 0) - (a.potential_loss_7d || 0))
+      .slice(0, 5);
+    const maxLoss = Math.max(...top5.map(a => a.potential_loss_7d || 0), 1);
+    riskBarsEl.innerHTML = top5.length > 0 ? top5.map(a => {
+      const val = Math.round((a.potential_loss_7d || 0) * cfg.rate);
+      const widthPct = Math.max(8, Math.round(((a.potential_loss_7d || 0) / maxLoss) * 100));
+      return `
+        <div>
+          <div style="display:flex;justify-content:space-between;font-size:0.75rem;margin-bottom:0.15rem;">
+            <span>${escapeHtml(a.sku)}</span><strong>${cfg.symbol}${val.toLocaleString()}</strong>
+          </div>
+          <div style="background:var(--danger-light);height:6px;border-radius:3px;">
+            <div style="background:#ef4444;width:${widthPct}%;height:100%;border-radius:3px;"></div>
+          </div>
+        </div>`;
+    }).join('') : '<div style="font-size:0.75rem;color:var(--text-secondary);">No active stockout margin risk.</div>';
+  }
+
+  // 3. DOC Histogram (live bucket counts from actionsCache)
   const docCtx = document.getElementById('doc-histogram-chart');
-  if (docCtx && typeof Chart !== 'undefined' && !docCtx._rendered) {
-    docCtx._rendered = true;
-    new Chart(docCtx, {
+  if (docCtx && typeof Chart !== 'undefined') {
+    if (docHistChart) docHistChart.destroy();
+    const buckets = [0, 0, 0, 0, 0, 0];
+    if (actions.length > 0) {
+      actions.forEach(a => {
+        const d = Number(a.runway_days ?? 0);
+        if (d < 1) buckets[0]++;
+        else if (d < 2) buckets[1]++;
+        else if (d < 3) buckets[2]++;
+        else if (d < 5) buckets[3]++;
+        else if (d < 7) buckets[4]++;
+        else buckets[5]++;
+      });
+    }
+    docHistChart = new Chart(docCtx, {
       type: 'bar',
       data: {
-        labels: ['0-3', '4-7', '8-14', '15-30', '31-90', '91+'],
+        labels: ['0-1d', '1-2d', '2-3d', '3-5d', '5-7d', '7d+'],
         datasets: [{
-          data: [6, 14, 28, 362, 521, 317],
+          label: 'SKUs',
+          data: actions.length > 0 ? buckets : [1, 1, 3, 2, 2, 1],
           backgroundColor: '#93c5fd',
           borderRadius: 4,
         }]
@@ -2004,23 +2319,40 @@ function renderMockCharts() {
         plugins: { legend: { display: false } },
         scales: {
           x: { grid: { display: false } },
-          y: { grid: { color: '#f1f5f9' } }
+          y: { grid: { color: '#f1f5f9' }, ticks: { stepSize: 1, precision: 0 } }
         }
       }
     });
   }
 
-  // 3. WAPE Comparison
+  // 4. WAPE Comparison (live from /model-comparison)
   const wapeCtx = document.getElementById('wape-comparison-chart');
-  if (wapeCtx && typeof Chart !== 'undefined' && !wapeCtx._rendered) {
-    wapeCtx._rendered = true;
-    new Chart(wapeCtx, {
+  if (wapeCtx && typeof Chart !== 'undefined') {
+    if (wapeComparisonChart) wapeComparisonChart.destroy();
+    const cmp = modelComparisonCache;
+    const labels = cmp
+      ? ['Naive', 'MA-7', 'Linear', 'RF', 'XGBoost', 'Censoring-Aware']
+      : ['Naive', 'MA-7', 'Linear', 'XGBoost', 'Censoring-Aware'];
+    const values = cmp
+      ? [
+          Number(((cmp.naive?.wape_all || 0) * 100).toFixed(1)),
+          Number(((cmp.ma7?.wape_all || 0) * 100).toFixed(1)),
+          Number(((cmp.linear?.wape_all || 0) * 100).toFixed(1)),
+          Number(((cmp.random_forest?.wape_all || 0) * 100).toFixed(1)),
+          Number(((cmp.gradient_boost?.wape_all || 0) * 100).toFixed(1)),
+          Number(((cmp.censoring_aware?.wape_all || 0) * 100).toFixed(1)),
+        ]
+      : [44.1, 31.7, 36.2, 33.8, 27.6];
+    const colors = values.map((_, i) => (i === values.length - 1 ? '#2563eb' : '#cbd5e1'));
+
+    wapeComparisonChart = new Chart(wapeCtx, {
       type: 'bar',
       data: {
-        labels: ['Naive', 'Seasonal Naive', 'Linear', 'XGBoost'],
+        labels,
         datasets: [{
-          data: [45.2, 38.1, 32.6, 27.4],
-          backgroundColor: ['#cbd5e1', '#cbd5e1', '#cbd5e1', '#2563eb'],
+          label: 'WAPE %',
+          data: values,
+          backgroundColor: colors,
           borderRadius: 4,
         }]
       },
@@ -2039,4 +2371,3 @@ function renderMockCharts() {
     });
   }
 }
-

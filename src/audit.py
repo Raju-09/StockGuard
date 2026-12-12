@@ -1,4 +1,4 @@
-﻿"""
+"""
 src/audit.py — Persistent Decision Audit Ledger & Purchase Order Tracker.
 
 Every inventory recommendation, human override, and purchase order approval
@@ -77,33 +77,69 @@ def log_recommendation(
     model_used: str = "censoring_aware_v2.1",
     db_path: Path | str = DB_PATH,
 ) -> str:
-    """Log an initial recommendation and return a traceable decision ID."""
-    decision_id = f"SG-{datetime.utcnow().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+    """Log an initial recommendation and return a traceable decision ID.
+    If a PENDING recommendation for this SKU already exists today, update it instead of creating duplicates.
+    """
     conn = get_db_connection(db_path)
-    with conn:
-        conn.execute(
-            """
-            INSERT INTO decisions (
-                decision_id, created_at, sku, forecast_p50, forecast_p90,
-                inventory_position, recommended_order, action_status, approved_order,
-                reason, model_used, user_notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, '')
-            """,
-            (
-                decision_id,
-                datetime.utcnow().isoformat(),
-                sku,
-                forecast_p50,
-                forecast_p90,
-                inventory_position,
-                recommended_order,
-                recommended_order,
-                reason,
-                model_used,
-            ),
-        )
-    conn.close()
-    return decision_id
+    try:
+        with conn:
+            today_prefix = datetime.utcnow().strftime("%Y-%m-%d")
+            cursor = conn.execute(
+                """
+                SELECT decision_id FROM decisions
+                WHERE sku = ? AND action_status = 'PENDING' AND created_at LIKE ?
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (sku, f"{today_prefix}%"),
+            )
+            existing = cursor.fetchone()
+            if existing:
+                decision_id = existing["decision_id"]
+                conn.execute(
+                    """
+                    UPDATE decisions
+                    SET forecast_p50 = ?, forecast_p90 = ?, inventory_position = ?,
+                        recommended_order = ?, approved_order = ?, reason = ?, model_used = ?
+                    WHERE decision_id = ?
+                    """,
+                    (
+                        forecast_p50,
+                        forecast_p90,
+                        inventory_position,
+                        recommended_order,
+                        recommended_order,
+                        reason,
+                        model_used,
+                        decision_id,
+                    ),
+                )
+                return decision_id
+
+            decision_id = f"SG-{datetime.utcnow().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+            conn.execute(
+                """
+                INSERT INTO decisions (
+                    decision_id, created_at, sku, forecast_p50, forecast_p90,
+                    inventory_position, recommended_order, action_status, approved_order,
+                    reason, model_used, user_notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, '')
+                """,
+                (
+                    decision_id,
+                    datetime.utcnow().isoformat(),
+                    sku,
+                    forecast_p50,
+                    forecast_p90,
+                    inventory_position,
+                    recommended_order,
+                    recommended_order,
+                    reason,
+                    model_used,
+                ),
+            )
+            return decision_id
+    finally:
+        conn.close()
 
 
 def record_action(

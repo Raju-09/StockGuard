@@ -1,0 +1,23 @@
+# Exclude local virtualenvs, git history, caches, and runtime DB from Docker context
+venv/
+.venv/
+.git/
+.github/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+htmlcov/
+.coverage
+notebooks/
+experiments/
+data/audit_log.db
+data/processed/
+logs/
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db

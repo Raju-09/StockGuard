@@ -3,7 +3,6 @@ tests/test_canonical.py — Tests for the Canonical Ingestion & Data Quality Eng
 """
 
 import pandas as pd
-import pytest
 
 from src.canonical import (
     suggest_column_mapping,

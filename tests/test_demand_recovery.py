@@ -3,7 +3,7 @@ tests/test_demand_recovery.py — Unit tests for latent demand reconstruction.
 """
 
 import pandas as pd
-import pytest
+
 from src.demand_recovery import DemandRecoveryEngine, run_censoring_ablation
 
 

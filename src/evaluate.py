@@ -16,19 +16,18 @@ Key split for the research question:
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pandas as pd
-from typing import Any, Callable
-
-from src.features import build_features
-from src.train import predict_with_model
-
 from sklearn.metrics import (
     average_precision_score,
     f1_score,
     precision_score,
     recall_score,
 )
+
+from src.train import predict_with_model
 
 # ── Regression metrics ────────────────────────────────────────────────────────
 
@@ -277,11 +276,11 @@ def walk_forward_cv(
     predicted_col: str = "predicted",
 ) -> dict[str, Any]:
     """Rolling-origin walk-forward cross-validation.
-    
+
     Splits time series into n_folds by sliding a training window forward.
     Each fold trains on all data up to a cutoff date and tests on the
     next test_days days. Returns per-fold and aggregate metrics.
-    
+
     Parameters
     ----------
     df : DataFrame with 'date' and 'product' columns, plus features.
@@ -290,7 +289,7 @@ def walk_forward_cv(
     test_days : number of days in each test fold.
     actual_col : column with ground-truth demand.
     predicted_col : temporary column name for predictions.
-    
+
     Returns
     -------
     dict with keys:
@@ -302,7 +301,7 @@ def walk_forward_cv(
     # Need at least test_days * 2 for train + test
     max_folds = max(1, (total_dates - test_days) // test_days)
     n_folds = min(n_folds, max_folds)
-    
+
     per_fold = []
     for fold_idx in range(n_folds):
         # Test window: slides from end backward
@@ -310,23 +309,23 @@ def walk_forward_cv(
         test_start_idx = test_end_idx - test_days
         if test_start_idx <= 0:
             break
-        
+
         test_dates_set = set(dates[test_start_idx:test_end_idx])
         train_dates_set = set(dates[:test_start_idx])
-        
+
         if len(train_dates_set) < 7:  # need minimum training data
             continue
-        
+
         train_df = df[df["date"].isin(train_dates_set)].copy()
         test_df = df[df["date"].isin(test_dates_set)].copy()
-        
+
         if len(test_df) == 0 or actual_col not in test_df.columns:
             continue
-        
+
         model = model_factory()
         model.fit(train_df)
         predictions = predict_with_model(model, test_df)
-        
+
         actuals = test_df[actual_col].values
         fold_result = {
             "fold_idx": fold_idx,
@@ -341,7 +340,7 @@ def walk_forward_cv(
             "bias": bias(actuals, predictions),
         }
         per_fold.append(fold_result)
-    
+
     # Aggregate
     if per_fold:
         aggregate = {}
@@ -352,7 +351,7 @@ def walk_forward_cv(
         aggregate["n_folds"] = len(per_fold)
     else:
         aggregate = {"n_folds": 0}
-    
+
     return {"per_fold": per_fold, "aggregate": aggregate}
 
 
@@ -362,7 +361,7 @@ def pinball_loss(
     alpha: float,
 ) -> float:
     """Pinball (quantile) loss for a given quantile level alpha.
-    
+
     For alpha=0.5 this equals 0.5 * MAE (median forecast).
     For alpha=0.9 it penalises under-prediction 9x more than over-prediction.
     Lower is better.
@@ -382,9 +381,9 @@ def interval_coverage(
     upper: pd.Series | np.ndarray,
 ) -> dict[str, float]:
     """Compute empirical coverage and width of prediction intervals.
-    
+
     For P10/P90 intervals, expected coverage ≈ 80%.
-    
+
     Returns
     -------
     dict with:

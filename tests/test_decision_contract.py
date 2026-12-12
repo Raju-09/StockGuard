@@ -4,6 +4,7 @@ Validates Prompt 2 and Section 16 minimum invariants.
 """
 
 import pytest
+
 from src.inventory.decision import (
     ActionType,
     DecisionEngine,
@@ -45,7 +46,7 @@ def test_quantile_monotonicity_enforced():
 def test_in_transit_stock_prevents_duplicate_purchasing():
     """If 50 units are in transit, system must not re-order the same 50 units."""
     forecast = DemandForecast(p10=8.0, p50=10.0, p90=14.0, daily_run_rate=10.0, daily_std=2.0)
-    
+
     # Case A: 0 on-hand, 0 in-transit -> Orders required
     state_empty = InventoryState(sku="BIS01", on_hand=0, in_transit=0, lead_time_days=3, moq=1, pack_size=1)
     decision_empty = DecisionEngine.evaluate(state_empty, forecast)
@@ -62,7 +63,7 @@ def test_in_transit_stock_prevents_duplicate_purchasing():
 def test_moq_and_pack_size_invariants():
     """All positive orders must satisfy: order >= MOQ and order % pack_size == 0."""
     forecast = DemandForecast(p10=4.0, p50=5.0, p90=7.0, daily_run_rate=5.0, daily_std=1.0)
-    
+
     # Target stock ~ 15 + safety buffer (~20 units total). On-hand = 2 -> Shortage ~ 18
     # MOQ = 50, Pack size = 12
     state = InventoryState(sku="EGG01", on_hand=2, lead_time_days=3, moq=50, pack_size=12)
@@ -83,7 +84,7 @@ def test_decision_contract_audit_reasons():
     """Contract must produce a multi-step human-readable explanation chain."""
     forecast = DemandForecast(p10=15.0, p50=20.0, p90=26.0, daily_run_rate=20.0, daily_std=4.0)
     state = InventoryState(sku="MILK01", on_hand=10, lead_time_days=2, lead_time_std=1.0, moq=20, pack_size=5)
-    
+
     decision = DecisionEngine.evaluate(state, forecast)
     d = decision.to_dict()
 

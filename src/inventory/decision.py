@@ -11,13 +11,13 @@ Implements the fundamental supply-chain equation:
   constrained_order  = max(ceil(raw_shortage / pack_size) * pack_size, MOQ)
 """
 
-from dataclasses import dataclass
-from enum import Enum
 import math
+from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 
-class ActionType(str, Enum):
+class ActionType(StrEnum):
     BUY = "BUY"
     HOLD = "HOLD"
     REVIEW = "REVIEW"

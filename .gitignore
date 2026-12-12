@@ -27,6 +27,7 @@ data/raw/*.csv
 
 # Processed outputs are also generated artifacts.
 data/processed/
+data/audit_log.db
 
 # ── Model artifacts ────────────────────────────────────────────────────────────
 *.joblib

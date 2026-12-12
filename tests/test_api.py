@@ -221,3 +221,73 @@ def test_v1_actions_execute_and_audit():
     assert "purchase_orders" in audit_data
     assert len(audit_data["decisions"]) > 0
     assert len(audit_data["purchase_orders"]) > 0
+
+
+def test_v1_monitoring_drift_endpoint():
+    res = client.get("/api/v1/monitoring/drift")
+    assert res.status_code == 200
+    data = res.json()
+    assert "baseline_rows" in data
+    assert "feature_drift" in data
+    assert "overall_status" in data
+
+
+def test_v1_po_export_csv_and_json():
+    # JSON format
+    res_json = client.get("/api/v1/po/export?format=json")
+    assert res_json.status_code == 200
+    data = res_json.json()
+    assert "purchase_orders" in data
+    assert data["count"] >= 1
+
+    # CSV format
+    res_csv = client.get("/api/v1/po/export?format=csv")
+    assert res_csv.status_code == 200
+    assert "text/csv" in res_csv.headers["content-type"]
+    assert "PO Number" in res_csv.text
+    assert "Product SKU" in res_csv.text
+
+
+def test_v1_roi_metrics():
+    res = client.get("/api/v1/roi/metrics")
+    assert res.status_code == 200
+    data = res.json()
+    assert "monthly_margin_protected" in data
+    assert "annual_gross_benefit" in data
+    assert "baseline_fill_rate" in data
+    assert data["baseline_fill_rate"] == 92.9
+    assert data["optimized_fill_rate"] == 95.4
+    assert data["fill_rate_improvement_pct"] == 2.5
+    assert data["stockout_reduction_pct"] == 38.9
+    assert data["roi_multiple"] == "4.8x"
+
+
+def test_v1_actions_queue_uses_trained_ml_model():
+    res = client.get("/api/v1/actions")
+    assert res.status_code == 200
+    data = res.json()
+    assert len(data["actions"]) > 0
+    wb = data["actions"][0]["why_breakdown"]
+    # Model provenance must reflect the actual trained model, not the old hardcoded string
+    assert wb["model_used"] != "Tobit Decensored + Base-Stock (s,S)"
+    assert "CensoringAwareModel" in wb["model_used"]
+
+
+def test_v1_actions_queue_model_selection():
+    # Model selection parameter allows switching to other trained models
+    res = client.get("/api/v1/actions?model=gradient_boost")
+    assert res.status_code == 200
+    data = res.json()
+    wb = data["actions"][0]["why_breakdown"]
+    assert "GradientBoostingModel" in wb["model_used"]
+
+
+def test_v1_actions_queue_graceful_fallback():
+    # Non-existent or failing model must gracefully fall back to MA28 without crashing
+    res = client.get("/api/v1/actions?model=non_existent_model_xyz")
+    assert res.status_code == 200
+    data = res.json()
+    wb = data["actions"][0]["why_breakdown"]
+    assert wb["model_used"] == "MA28 Fallback"
+
+

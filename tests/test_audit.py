@@ -1,8 +1,7 @@
-﻿"""
+"""
 tests/test_audit.py — Tests for SQLite Decision Ledger and Purchase Order Lifecycle.
 """
 
-import pytest
 from src.audit import (
     get_audit_history,
     get_purchase_orders,
@@ -82,3 +81,33 @@ def test_dismiss_decision(tmp_path):
 
     pos = get_purchase_orders(db_path=db_file)
     assert len(pos) == 0
+
+
+def test_log_recommendation_deduplication(tmp_path):
+    """Calling log_recommendation multiple times for the same SKU while PENDING updates rather than duplicating."""
+    db_file = tmp_path / "test_audit_dedup.db"
+
+    dec_id_1 = log_recommendation(
+        sku="Milk",
+        forecast_p50=20.0,
+        forecast_p90=28.0,
+        inventory_position=15,
+        recommended_order=30,
+        reason="Stockout risk alert",
+        db_path=db_file,
+    )
+    dec_id_2 = log_recommendation(
+        sku="Milk",
+        forecast_p50=22.0,
+        forecast_p90=30.0,
+        inventory_position=14,
+        recommended_order=36,
+        reason="Updated forecast alert",
+        db_path=db_file,
+    )
+
+    assert dec_id_1 == dec_id_2
+    history = get_audit_history(db_path=db_file)
+    assert len(history) == 1
+    assert history[0]["recommended_order"] == 36
+    assert history[0]["reason"] == "Updated forecast alert"

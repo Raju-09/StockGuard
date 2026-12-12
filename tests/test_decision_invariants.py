@@ -4,7 +4,6 @@ leakage prevention, and probabilistic forecasts (Google Production ML guidance).
 """
 
 import numpy as np
-import pytest
 
 from src.data import load_observed
 from src.features import build_features
