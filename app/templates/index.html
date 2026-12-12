@@ -105,12 +105,12 @@
 
       <div class="sidebar-footer">
         <div class="store-card">
-          <div class="store-name">Demo Retail Store</div>
+          <div class="store-name">{{ user.store_name if user else "My Store" }}</div>
           <div class="store-meta">10 FMCG SKUs &middot; 2 warehouses</div>
         </div>
         <div class="offline-status">
           <span class="status-dot"></span>
-          <span>Local Mode (Runs offline)</span>
+          <span>{{ user.email if user else "Authenticated" }}</span>
         </div>
         <div style="font-size:0.65rem;color:var(--text-muted);margin-top:0.35rem;">StockGuard v1.0 &middot; 116 Tests Passing</div>
       </div>
@@ -123,7 +123,7 @@
       <header class="top-header">
         <div class="header-left">
           <select class="header-select">
-            <option>Demo Store</option>
+            <option>{{ user.store_name if user else "My Store" }}</option>
             <option>Main Warehouse</option>
           </select>
           <div class="header-date">
@@ -151,10 +151,11 @@
           <button class="btn-light-secondary" onclick="loadSampleStore()" title="Reset to verified benchmark store">Reset Sample</button>
           <button class="btn-light-primary" onclick="openOnboardingModal()">+ Import Data</button>
 
-          <div class="user-profile">
-            <div class="user-avatar">A</div>
-            <span class="user-name">Ananya</span>
+          <div class="user-profile" title="{{ user.email if user else '' }}">
+            <div class="user-avatar">{{ (user.name[0] | upper) if user and user.name else "R" }}</div>
+            <span class="user-name">{{ user.name if user else "Retailer" }}</span>
           </div>
+          <a href="/auth/logout" class="btn-light-secondary" style="text-decoration:none;">Sign Out</a>
         </div>
       </header>
 

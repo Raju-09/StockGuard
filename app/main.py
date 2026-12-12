@@ -19,7 +19,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+import secrets
+from urllib.parse import urlencode
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -50,6 +55,17 @@ from src.predict import (
 )
 from src.predict import (
     predict as run_predict,
+)
+from src.auth import (
+    OAUTH_STATE_COOKIE,
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    authenticate_user,
+    create_session_token,
+    get_current_user_optional,
+    register_user,
+    require_user,
+    upsert_google_user,
 )
 from src.train import _load_registry
 
@@ -167,10 +183,154 @@ def landing(request: Request) -> Any:
     return templates.TemplateResponse(request=request, name="landing.html")
 
 
+class RegisterPayload(BaseModel):
+    email: str = Field(..., min_length=3)
+    password: str = Field(..., min_length=6)
+    name: str = Field("", max_length=100)
+    store_name: str = Field("", max_length=120)
+
+
+class LoginPayload(BaseModel):
+    email: str = Field(..., min_length=3)
+    password: str = Field(..., min_length=1)
+
+
+def _set_session_cookie(resp: Response, user: dict[str, Any]) -> None:
+    token = create_session_token(user)
+    is_https = os.getenv("RENDER", "").lower() == "true"
+    resp.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        path="/",
+    )
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(request: Request) -> Any:
+    if get_current_user_optional(request):
+        return RedirectResponse(url="/dashboard", status_code=302)
+    return templates.TemplateResponse(request=request, name="login.html")
+
+
+@app.post("/auth/register")
+def auth_register(payload: RegisterPayload) -> JSONResponse:
+    try:
+        user = register_user(
+            email=payload.email,
+            password=payload.password,
+            name=payload.name,
+            store_name=payload.store_name,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    resp = JSONResponse({"ok": True, "user": user})
+    _set_session_cookie(resp, user)
+    return resp
+
+
+@app.post("/auth/login")
+def auth_login(payload: LoginPayload) -> JSONResponse:
+    user = authenticate_user(payload.email, payload.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    resp = JSONResponse({"ok": True, "user": user})
+    _set_session_cookie(resp, user)
+    return resp
+
+
+@app.get("/auth/logout")
+@app.post("/auth/logout")
+def auth_logout() -> RedirectResponse:
+    resp = RedirectResponse(url="/login", status_code=302)
+    resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
+@app.get("/auth/me")
+def auth_me(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return {"user": user}
+
+
+@app.get("/auth/google/login")
+def google_login(request: Request) -> RedirectResponse:
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    client_secret = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+    if not client_id or not client_secret:
+        return RedirectResponse(url="/login?error=google_not_configured", status_code=302)
+
+    redirect_uri = os.getenv(
+        "GOOGLE_REDIRECT_URI",
+        str(request.url_for("google_callback")),
+    )
+    state = secrets.token_urlsafe(24)
+    params = urlencode({
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "access_type": "offline",
+        "prompt": "select_account",
+    })
+    resp = RedirectResponse(url=f"https://accounts.google.com/o/oauth2/v2/auth?{params}", status_code=302)
+    resp.set_cookie(OAUTH_STATE_COOKIE, state, max_age=300, httponly=True, samesite="lax", path="/")
+    return resp
+
+
+@app.get("/auth/google/callback", name="google_callback")
+async def google_callback(request: Request, code: str = "", state: str = "") -> RedirectResponse:
+    expected_state = request.cookies.get(OAUTH_STATE_COOKIE, "")
+    if not code or not state or not expected_state or state != expected_state:
+        return RedirectResponse(url="/login?error=google_oauth_failed", status_code=302)
+
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    client_secret = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+    redirect_uri = os.getenv("GOOGLE_REDIRECT_URI", str(request.url_for("google_callback")))
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            tok = await client.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "code": code,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "redirect_uri": redirect_uri,
+                    "grant_type": "authorization_code",
+                },
+            )
+            tok.raise_for_status()
+            access_token = tok.json().get("access_token")
+            info = await client.get(
+                "https://www.googleapis.com/oauth2/v2/userinfo",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            info.raise_for_status()
+            profile = info.json()
+    except Exception:
+        return RedirectResponse(url="/login?error=google_oauth_failed", status_code=302)
+
+    user = upsert_google_user(
+        email=profile.get("email", ""),
+        name=profile.get("name", ""),
+        google_sub=profile.get("id", ""),
+    )
+    resp = RedirectResponse(url="/dashboard", status_code=302)
+    resp.delete_cookie(OAUTH_STATE_COOKIE, path="/")
+    _set_session_cookie(resp, user)
+    return resp
+
+
 @app.get("/dashboard", response_class=HTMLResponse)
 def dashboard(request: Request) -> Any:
-    """Serve the full intelligence dashboard."""
-    return templates.TemplateResponse(request=request, name="index.html")
+    """Serve the full intelligence dashboard (requires authenticated retailer)."""
+    user = get_current_user_optional(request)
+    if not user:
+        return RedirectResponse(url="/login", status_code=302)
+    return templates.TemplateResponse(request=request, name="index.html", context={"user": user})
 
 
 @app.get("/health")
@@ -187,7 +347,7 @@ def health() -> dict[str, Any]:
     }
 
 
-@app.get("/products")
+@app.get("/products", dependencies=[Depends(require_user)])
 def list_products() -> dict[str, Any]:
     """Return list of products with observed summary stats for the UI dropdown."""
     try:
@@ -206,7 +366,7 @@ def list_products() -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"Failed to load products: {exc}") from exc
 
 
-@app.post("/predict")
+@app.post("/predict", dependencies=[Depends(require_user)])
 def predict_endpoint(payload: PredictPayload) -> dict[str, Any]:
     """Predict demand, stockout risk, and recommended replenishment order."""
     try:
@@ -248,7 +408,7 @@ def predict_endpoint(payload: PredictPayload) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"Inference error: {exc}") from exc
 
 
-@app.get("/simulation-results")
+@app.get("/simulation-results", dependencies=[Depends(require_user)])
 def simulation_results() -> dict[str, Any]:
     """Return precomputed replenishment policy simulation results."""
     if not SIM_RESULTS_PATH.exists():
@@ -297,7 +457,7 @@ def simulation_results() -> dict[str, Any]:
     return {"results": data}
 
 
-@app.get("/model-comparison")
+@app.get("/model-comparison", dependencies=[Depends(require_user)])
 def model_comparison() -> dict[str, Any]:
     """Return precomputed test-set error metrics for all trained models."""
     if not RESULTS_PATH.exists():
@@ -310,8 +470,8 @@ def model_comparison() -> dict[str, Any]:
     return {"comparison": data}
 
 
-@app.get("/monitoring/drift")
-@app.get("/api/v1/monitoring/drift")
+@app.get("/monitoring/drift", dependencies=[Depends(require_user)])
+@app.get("/api/v1/monitoring/drift", dependencies=[Depends(require_user)])
 def get_drift_telemetry() -> dict[str, Any]:
     """Return Population Stability Index (PSI) and feature drift telemetry."""
     try:
@@ -323,7 +483,7 @@ def get_drift_telemetry() -> dict[str, Any]:
         ) from exc
 
 
-@app.post("/cold-start")
+@app.post("/cold-start", dependencies=[Depends(require_user)])
 def cold_start_endpoint(payload: ColdStartPayload) -> dict[str, Any]:
     """Generate cold-start launch demand and pilot replenishment for a new SKU."""
     try:
@@ -362,7 +522,7 @@ def cold_start_endpoint(payload: ColdStartPayload) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"Cold start inference error: {exc}") from exc
 
 
-@app.post("/simulate-what-if")
+@app.post("/simulate-what-if", dependencies=[Depends(require_user)])
 def simulate_what_if(payload: WhatIfPayload) -> dict[str, Any]:
     """Simulate 'what-if' shocks (supplier delays, inventory shocks, promo overrides)."""
     try:
@@ -428,16 +588,16 @@ def simulate_what_if(payload: WhatIfPayload) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"What-if simulation error: {exc}") from exc
 
 
-@app.get("/catalog-metadata")
+@app.get("/catalog-metadata", dependencies=[Depends(require_user)])
 def get_catalog_metadata() -> dict[str, Any]:
     """Return reference metadata for catalog SKUs."""
     from src.cold_start import CATALOG_METADATA
     return {"catalog": CATALOG_METADATA}
 
 
-@app.get("/store-overview")
-@app.get("/api/v1/store/status")
-@app.get("/api/v1/store/overview")
+@app.get("/store-overview", dependencies=[Depends(require_user)])
+@app.get("/api/v1/store/status", dependencies=[Depends(require_user)])
+@app.get("/api/v1/store/overview", dependencies=[Depends(require_user)])
 def store_overview() -> dict[str, Any]:
     """Return all SKUs ranked by urgency for the Action Center procurement queue.
 
@@ -517,7 +677,7 @@ def store_overview() -> dict[str, Any]:
 
 # ── v1.0 Product Endpoints: Onboarding, Action Center, & Audit History ──────────
 
-@app.post("/api/v1/upload/preview")
+@app.post("/api/v1/upload/preview", dependencies=[Depends(require_user)])
 def upload_preview(payload: UploadPreviewPayload) -> dict[str, Any]:
     """Parse uploaded CSV/text, detect columns, suggest mappings, and return preview rows."""
     try:
@@ -542,7 +702,7 @@ def upload_preview(payload: UploadPreviewPayload) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"Could not parse CSV: {exc}") from exc
 
 
-@app.post("/api/v1/upload/validate-and-ingest")
+@app.post("/api/v1/upload/validate-and-ingest", dependencies=[Depends(require_user)])
 def validate_and_ingest(payload: ColumnMappingPayload) -> dict[str, Any]:
     """Validate mapping against canonical schema, run quality diagnostics, and ingest."""
     try:
@@ -569,7 +729,7 @@ def validate_and_ingest(payload: ColumnMappingPayload) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"Ingestion error: {exc}") from exc
 
 
-@app.post("/api/v1/store/load-sample")
+@app.post("/api/v1/store/load-sample", dependencies=[Depends(require_user)])
 def load_sample_store() -> dict[str, Any]:
     """Reset store data back to the realistic benchmark demo store (10 SKUs, 120 days)."""
     try:
@@ -584,7 +744,7 @@ def load_sample_store() -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"Reset error: {exc}") from exc
 
 
-@app.get("/api/v1/actions", response_model=ActionQueueResponse)
+@app.get("/api/v1/actions", response_model=ActionQueueResponse, dependencies=[Depends(require_user)])
 def get_action_center(model: str = "censoring_aware") -> ActionQueueResponse:
     """Get prioritized actionable decisions with decision IDs and 'Why?' audit contract."""
     try:
@@ -594,7 +754,7 @@ def get_action_center(model: str = "censoring_aware") -> ActionQueueResponse:
 
 
 
-@app.post("/api/v1/actions/execute")
+@app.post("/api/v1/actions/execute", dependencies=[Depends(require_user)])
 def execute_action(payload: ActionExecutePayload) -> dict[str, Any]:
     """Execute human approval, adjustment, or dismissal with persistent audit trail."""
     try:
@@ -622,7 +782,7 @@ def execute_action(payload: ActionExecutePayload) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"Action execution error: {exc}") from exc
 
 
-@app.get("/api/v1/audit/history", response_model=AuditHistoryResponse)
+@app.get("/api/v1/audit/history", response_model=AuditHistoryResponse, dependencies=[Depends(require_user)])
 def get_audit_log(limit: int = 50) -> AuditHistoryResponse:
     """Retrieve persistent decision history and created purchase orders."""
     try:
@@ -638,7 +798,7 @@ def get_audit_log(limit: int = 50) -> AuditHistoryResponse:
         raise HTTPException(status_code=500, detail=f"Audit query error: {exc}") from exc
 
 
-@app.get("/api/v1/po/export")
+@app.get("/api/v1/po/export", dependencies=[Depends(require_user)])
 def export_purchase_orders(format: str = "csv") -> Any:
     """Export approved and recommended purchase orders in standardized CSV or JSON format for ERP/distributors."""
     try:
@@ -704,7 +864,7 @@ def export_purchase_orders(format: str = "csv") -> Any:
         raise HTTPException(status_code=500, detail=f"PO Export error: {exc}") from exc
 
 
-@app.get("/api/v1/roi/metrics")
+@app.get("/api/v1/roi/metrics", dependencies=[Depends(require_user)])
 def get_roi_metrics() -> dict[str, Any]:
     """Calculate measurable commercial ROI, margin loss prevention, and working capital optimization."""
     try:

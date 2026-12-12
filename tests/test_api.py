@@ -6,6 +6,44 @@ from app.main import app
 from fastapi.testclient import TestClient
 
 client = TestClient(app)
+# Authenticate test retailer session for protected API/dashboard tests
+_reg = client.post(
+    "/auth/register",
+    json={
+        "email": "retailer-test@stockguard.local",
+        "password": "test-password-123",
+        "name": "Test Retailer",
+        "store_name": "Test Kirana Store",
+    },
+)
+if _reg.status_code != 200:
+    client.post(
+        "/auth/login",
+        json={"email": "retailer-test@stockguard.local", "password": "test-password-123"},
+    )
+
+
+def test_unauthenticated_dashboard_redirects_to_login():
+    anon = TestClient(app)
+    res = anon.get("/dashboard", follow_redirects=False)
+    assert res.status_code == 302
+    assert res.headers["location"] == "/login"
+
+
+def test_unauthenticated_api_returns_401():
+    anon = TestClient(app)
+    assert anon.get("/api/v1/actions").status_code == 401
+    assert anon.post("/predict", json={"product": "Milk", "current_inventory": 10, "price": 50}).status_code == 401
+
+
+def test_login_page_and_google_oauth_unconfigured(monkeypatch):
+    monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
+    monkeypatch.delenv("GOOGLE_CLIENT_SECRET", raising=False)
+    anon = TestClient(app)
+    assert anon.get("/login").status_code == 200
+    res = anon.get("/auth/google/login", follow_redirects=False)
+    assert res.status_code == 302
+    assert "google_not_configured" in res.headers["location"]
 
 
 def test_index_landing():
