@@ -1736,27 +1736,37 @@ async function dismissAction(decisionId) {
 function openAdjustModal(decisionId, defaultUnits, unitPrice, skuName) {
   currentAdjustTarget = { decisionId, unitPrice };
   const titleEl = document.getElementById('adjust-sku-title');
-  const inputEl = document.getElementById('adjust-units-input');
-  const noteEl  = document.getElementById('adjust-notes-input');
+  const inputEl = document.getElementById('adjust-qty-input') || document.getElementById('adjust-units-input');
+  const noteEl  = document.getElementById('adjust-reason-input') || document.getElementById('adjust-notes-input');
 
   if (titleEl) titleEl.textContent = `SKU: ${skuName} (${decisionId})`;
   if (inputEl) inputEl.value = defaultUnits;
   if (noteEl)  noteEl.value = '';
 
-  document.getElementById('adjust-modal').classList.add('open');
+  const modal = document.getElementById('adjust-modal');
+  if (modal) {
+    modal.style.display = 'flex';
+    modal.classList.add('open');
+  }
 }
 
 function closeAdjustModal(e) {
-  if (e && e.target !== document.getElementById('adjust-modal')) return;
-  document.getElementById('adjust-modal').classList.remove('open');
+  const modal = document.getElementById('adjust-modal');
+  if (e && e.target !== modal) return;
+  if (modal) {
+    modal.style.display = 'none';
+    modal.classList.remove('open');
+  }
   currentAdjustTarget = null;
 }
 
 async function confirmAdjustAction() {
   if (!currentAdjustTarget) return;
 
-  const units = parseInt(document.getElementById('adjust-units-input').value, 10);
-  const note  = document.getElementById('adjust-notes-input').value || 'Quantity adjusted by operator';
+  const inputEl = document.getElementById('adjust-qty-input') || document.getElementById('adjust-units-input');
+  const noteEl  = document.getElementById('adjust-reason-input') || document.getElementById('adjust-notes-input');
+  const units = parseInt(inputEl?.value, 10);
+  const note  = noteEl?.value || 'Quantity adjusted by operator';
 
   if (!units || units < 1) {
     showToast('Please enter a valid positive unit quantity.');
@@ -2369,5 +2379,41 @@ function renderMockCharts() {
         }
       }
     });
+  }
+}
+
+
+async function runColdStartAnalysis() {
+  const name = document.getElementById('cs-product-name')?.value?.trim() || 'New SKU';
+  const category = document.getElementById('cs-category')?.value?.trim() || 'Grocery';
+  const price = parseFloat(document.getElementById('cs-price')?.value) || 50;
+  const outEl = document.getElementById('cold-start-results');
+  if (!outEl) return;
+
+  outEl.style.display = 'block';
+  outEl.innerHTML = '<div style="color:var(--text-secondary);font-size:0.82rem;">Finding analog match via Gower distance...</div>';
+
+  try {
+    const res = await apiPost('/cold-start', {
+      product_name: name,
+      category,
+      price,
+      lead_time_days: 3,
+      moq: 10,
+      case_pack: 5,
+      perishable: category.toLowerCase().includes('dairy'),
+    });
+    const analogs = (res.analog_matches || []).slice(0, 3)
+      .map(a => `<li><strong>${escapeHtml(a.product)}</strong> (similarity: ${(Number(a.similarity || 0) * 100).toFixed(0)}%)</li>`)
+      .join('');
+    outEl.innerHTML = `
+      <div style="font-size:0.85rem;font-weight:700;margin-bottom:0.4rem;">Prior Forecast: ${Number(res.expected_daily_demand || 0).toFixed(1)} units/day</div>
+      <div style="font-size:0.78rem;color:var(--text-secondary);margin-bottom:0.5rem;">
+        Recommended Initial Order: <strong>${res.recommended_initial_order ?? '—'} units</strong> &middot; Confidence: <strong>${escapeHtml(res.confidence || 'Medium')}</strong>
+      </div>
+      ${analogs ? `<ul style="margin:0.25rem 0 0 1.1rem;font-size:0.76rem;color:var(--text-secondary);">${analogs}</ul>` : ''}
+    `;
+  } catch (err) {
+    outEl.innerHTML = `<div style="color:var(--danger);font-size:0.8rem;">${escapeHtml(err.message || 'Cold-start analysis failed.')}</div>`;
   }
 }
