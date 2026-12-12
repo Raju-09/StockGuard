@@ -1759,3 +1759,15 @@ make train    # Train all models
 ---
 
 > **Built with zero vibe-coding.** Every feature has a business reason, every metric has a formula, every recommendation has an explanation, and every decision is logged forever.
+
+---
+
+## 🛠️ CLI Inventory Audit Tool
+
+Run rapid command-line audits for safety stock and reorder points:
+
+```bash
+python scripts/audit_cli.py --demand 120 --lead-time 5 --service-level 0.95
+```
+
+See [docs/architecture.md](docs/architecture.md) for full architectural documentation.
